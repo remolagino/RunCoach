@@ -106,20 +106,17 @@ data class WorkoutPlan(
             }
         }
 
-        if (extraWalkSec > 0) {
-            segments += WorkoutSegment(
-                type = PhaseType.EXTENDED_WALK,
-                label = "Marche calme (objectif ${minTotalDurationSec / 60} min)",
-                durationSec = extraWalkSec,
-                targetBpmRange = walkRange
-            )
-        }
-
-        if (cooldownSec > 0) {
+        val finishWalkSec = totalFinishWalkSec
+        if (finishWalkSec > 0) {
+            val finishLabel = if (extraWalkSec > 0) {
+                "Fin · Marche calme (objectif ${minTotalDurationSec / 60} min)"
+            } else {
+                "Fin · Marche calme"
+            }
             segments += WorkoutSegment(
                 type = PhaseType.COOLDOWN,
-                label = "Fin · Marche calme",
-                durationSec = cooldownSec,
+                label = finishLabel,
+                durationSec = finishWalkSec,
                 targetBpmRange = walkRange
             )
         }

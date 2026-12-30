@@ -61,7 +61,10 @@ class MainActivity : ComponentActivity() {
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? WorkoutForegroundService.LocalBinder ?: return
-            workoutService = binder.getService()
+            val boundService = binder.getService()
+            boundService.updateSettings(repository.state.value.settings)
+            boundService.refreshVoices()
+            workoutService = boundService
             isBound = true
         }
 
@@ -69,6 +72,11 @@ class MainActivity : ComponentActivity() {
             workoutService = null
             isBound = false
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        workoutService?.refreshVoices()
     }
 
     private val permissionLauncher = registerForActivityResult(
@@ -139,6 +147,8 @@ private fun FitbitRunCoachApp(
     val sessionState by (service?.sessionState?.collectAsState() ?: remember { mutableStateOf(WorkoutSessionState()) })
     val bleState by (service?.bleManager?.connectionState?.collectAsState() ?: remember { mutableStateOf<BleConnectionState>(BleConnectionState.Disconnected) })
     val discoveredDevices by (service?.bleManager?.discoveredDevices?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
+    val availableVoices by (service?.availableFrenchVoices?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
+    val activeVoiceLabel by (service?.activeVoiceLabel?.collectAsState() ?: remember { mutableStateOf("Automatique (meilleure voix FR)") })
 
     val activeProgram = appState.activeProgram
     val selectedPlan = appState.activePlan
@@ -224,12 +234,17 @@ private fun FitbitRunCoachApp(
                 )
                 2 -> SettingsScreen(
                     settings = appState.settings,
+                    availableVoices = availableVoices,
+                    activeVoiceLabel = activeVoiceLabel,
                     onUpdateSettings = { transform ->
                         repository.updateSettings(transform)
                         service?.updateSettings(repository.state.value.settings)
                     },
                     onTestVoice = {
                         service?.testVoice(appState.settings)
+                    },
+                    onRefreshVoices = {
+                        service?.refreshVoices()
                     }
                 )
             }

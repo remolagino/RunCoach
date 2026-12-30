@@ -1,5 +1,6 @@
 package com.fitbitruncoach.ui
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,13 +18,23 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SettingsVoice
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -36,20 +47,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.fitbitruncoach.model.CoachSettings
 import com.fitbitruncoach.model.HeartRateZone
+import com.fitbitruncoach.service.TtsVoiceOption
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     settings: CoachSettings,
+    availableVoices: List<TtsVoiceOption>,
+    activeVoiceLabel: String,
     onUpdateSettings: ((CoachSettings) -> CoachSettings) -> Unit,
-    onTestVoice: () -> Unit
+    onTestVoice: () -> Unit,
+    onRefreshVoices: () -> Unit
 ) {
+    val context = LocalContext.current
+    var voiceMenuExpanded by remember { mutableStateOf(false) }
     var ageText by remember { mutableStateOf(settings.age.toString()) }
     var restingHrText by remember { mutableStateOf(settings.restingHr.toString()) }
     var manualMaxHrText by remember { mutableStateOf(settings.manualMaxHr?.toString() ?: "") }
@@ -184,6 +203,142 @@ fun SettingsScreen(
                     checked = settings.audioDuckingEnabled,
                     onCheckedChange = { checked -> onUpdateSettings { it.copy(audioDuckingEnabled = checked) } }
                 )
+
+                // Voice selector (best French voice auto + manual override)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = CoachPalette.VoltGreen,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Voix française (${availableVoices.size} détectées)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        IconButton(onClick = onRefreshVoices, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Actualiser les voix",
+                                tint = CoachPalette.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    val selectedDisplay = if (settings.ttsVoiceName == null) {
+                        "Automatique (meilleure voix FR)"
+                    } else {
+                        availableVoices.firstOrNull { it.name == settings.ttsVoiceName }?.displayLabel
+                            ?: "Automatique (meilleure voix FR)"
+                    }
+
+                    ExposedDropdownMenuBox(
+                        expanded = voiceMenuExpanded,
+                        onExpandedChange = { voiceMenuExpanded = !voiceMenuExpanded },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = selectedDisplay,
+                            onValueChange = {},
+                            readOnly = true,
+                            singleLine = true,
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = voiceMenuExpanded)
+                            },
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth()
+                        )
+                        ExposedDropdownMenu(
+                            expanded = voiceMenuExpanded,
+                            onDismissRequest = { voiceMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            "Automatique (meilleure voix FR)",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            "Sélectionne la voix fr-FR la plus qualitative",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = CoachPalette.TextSecondary
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    voiceMenuExpanded = false
+                                    onUpdateSettings { it.copy(ttsVoiceName = null) }
+                                }
+                            )
+                            availableVoices.forEach { voice ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                voice.displayLabel,
+                                                fontWeight = if (voice.name == settings.ttsVoiceName) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                            Text(
+                                                voice.name,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CoachPalette.TextSecondary
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        voiceMenuExpanded = false
+                                        onUpdateSettings { it.copy(ttsVoiceName = voice.name) }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Voix active : $activeVoiceLabel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CoachPalette.TextSecondary
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SettingsVoice,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Installer d'autres voix FR (Paramètres Android)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
 
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     val clampedRate = settings.ttsSpeechRate.coerceIn(0.90f, 1.30f)

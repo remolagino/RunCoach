@@ -28,6 +28,7 @@ data class CoachSettings(
     val audioDuckingEnabled: Boolean = true,
     val ttsSpeechRate: Float = 0.95f,
     val ttsBoostDb: Int = 8,
+    val ttsVoiceName: String? = null,
     val phoneVibrationEnabled: Boolean = true,
     val watchNotificationEnabled: Boolean = true,
     val hrAlertCooldownSec: Int = 20,

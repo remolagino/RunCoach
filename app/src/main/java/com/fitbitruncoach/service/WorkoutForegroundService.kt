@@ -87,6 +87,9 @@ class WorkoutForegroundService : Service() {
     companion object {
         private const val FOREGROUND_CHANNEL_ID = "coach_foreground_service"
         private const val FOREGROUND_NOTIFICATION_ID = 1001
+        private const val HR_PHASE_GRACE_SEC = 15
+        private const val HR_PRE_END_QUIET_SEC = 7
+        private const val HR_BACK_IN_ZONE_STABLE_SEC = 4
     }
 
     inner class LocalBinder : Binder() {
@@ -108,8 +111,22 @@ class WorkoutForegroundService : Service() {
     private var currentSettings: CoachSettings = CoachSettings()
     private var lastHrAlertEpochSec: Long = 0L
 
+    // Per-session coaching state
+    private var segmentElapsedSec: Int = 0
+    private var halfwayAnnounced: Boolean = false
+    private var threeMinLeftAnnounced: Boolean = false
+    private var wasOutOfZoneAlerted: Boolean = false
+    private var inZoneStableSec: Int = 0
+    private var hrAlertVariantCounter: Int = 0
+
     private val _sessionState = MutableStateFlow(WorkoutSessionState())
     val sessionState: StateFlow<WorkoutSessionState> = _sessionState.asStateFlow()
+
+    val availableFrenchVoices: StateFlow<List<TtsVoiceOption>>
+        get() = alertManager.availableFrenchVoices
+
+    val activeVoiceLabel: StateFlow<String>
+        get() = alertManager.activeVoiceLabel
 
     override fun onCreate() {
         super.onCreate()
@@ -135,6 +152,11 @@ class WorkoutForegroundService : Service() {
 
     fun updateSettings(settings: CoachSettings) {
         currentSettings = settings
+        alertManager.updatePreferredVoice(settings.ttsVoiceName)
+    }
+
+    fun refreshVoices() {
+        alertManager.refreshVoices(currentSettings.ttsVoiceName)
     }
 
     fun testVoice(settings: CoachSettings) {
@@ -152,10 +174,18 @@ class WorkoutForegroundService : Service() {
 
     fun startWorkout(plan: WorkoutPlan, settings: CoachSettings) {
         currentSettings = settings
+        alertManager.updatePreferredVoice(settings.ttsVoiceName)
         val timeline = plan.buildTimeline(settings)
         if (timeline.isEmpty()) return
 
         lastHrAlertEpochSec = 0L
+        segmentElapsedSec = 0
+        halfwayAnnounced = false
+        threeMinLeftAnnounced = false
+        wasOutOfZoneAlerted = false
+        inZoneStableSec = 0
+        hrAlertVariantCounter = 0
+
         acquireWakeLock()
 
         val needsGps = timeline.any { it.isDistanceBased }
@@ -184,7 +214,7 @@ class WorkoutForegroundService : Service() {
             else seg.durationSec
         }
 
-        _sessionState.value = WorkoutSessionState(
+        val initialState = WorkoutSessionState(
             isRunning = true,
             isPaused = false,
             isCompleted = false,
@@ -200,8 +230,13 @@ class WorkoutForegroundService : Service() {
             currentBpm = bleManager.liveBpm.value,
             hrGuidance = evaluateGuidance(bleManager.liveBpm.value, timeline.first(), settings)
         )
+        _sessionState.value = initialState
 
-        announceSegmentStart(timeline.first())
+        announceSegmentStart(
+            segment = timeline.first(),
+            hasRunSegments = timeline.any { it.type == PhaseType.RUN },
+            withTopChime = false
+        )
         startTicker()
     }
 
@@ -209,12 +244,17 @@ class WorkoutForegroundService : Service() {
         val state = _sessionState.value
         if (!state.isRunning) return
         lastLocation = null
-        _sessionState.value = state.copy(isPaused = !state.isPaused)
+        val nowPaused = !state.isPaused
+        if (nowPaused) {
+            alertManager.cancelAudioSequence()
+        }
+        _sessionState.value = state.copy(isPaused = nowPaused)
     }
 
     fun stopWorkout() {
         timerJob?.cancel()
         timerJob = null
+        alertManager.cancelAudioSequence()
         stopLocationTracking()
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -274,10 +314,11 @@ class WorkoutForegroundService : Service() {
         val nextSegDist = state.segmentDistanceMeters + deltaMeters
         if (nextSegDist >= target) {
             advanceToNextSegment(
-                state.copy(
+                state = state.copy(
                     segmentDistanceMeters = nextSegDist,
                     totalDistanceMeters = nextTotalDist
-                )
+                ),
+                cameFromTimedCountdown = false
             )
         } else {
             val updated = state.copy(
@@ -302,14 +343,13 @@ class WorkoutForegroundService : Service() {
                 val bpm = bleManager.liveBpm.value
                 val guidance = evaluateGuidance(bpm, segment, currentSettings)
 
+                segmentElapsedSec += 1
                 var tracked = state.runSecondsTracked
                 var inZone = state.runSecondsInZone
                 if (segment.type == PhaseType.RUN && bpm != null) {
                     tracked += 1
                     if (guidance == HrGuidance.IN_ZONE) inZone += 1
                 }
-
-                maybeTriggerHrAlert(segment, bpm, guidance)
 
                 val nextElapsed = state.totalElapsedSec + 1
 
@@ -323,10 +363,15 @@ class WorkoutForegroundService : Service() {
                     )
                     _sessionState.value = updated
                     updateForegroundNotification(updated.planName, segment, 0, updated.segmentRemainingMeters, bpm)
+
+                    val milestoneSpoken = maybeTriggerMilestones(updated, segment, nextRemaining = -1)
+                    if (!milestoneSpoken) {
+                        maybeTriggerHrAlert(segment, bpm, guidance, segmentElapsedSec, remainingSec = -1)
+                    }
                 } else {
                     val nextRemaining = state.segmentRemainingSec - 1
                     if (nextRemaining > 0) {
-                        _sessionState.value = state.copy(
+                        val updated = state.copy(
                             segmentRemainingSec = nextRemaining,
                             totalElapsedSec = nextElapsed,
                             currentBpm = bpm,
@@ -334,15 +379,29 @@ class WorkoutForegroundService : Service() {
                             runSecondsTracked = tracked,
                             runSecondsInZone = inZone
                         )
+                        _sessionState.value = updated
                         updateForegroundNotification(state.planName, segment, nextRemaining, 0, bpm)
+
+                        val countdownSpoken = maybeTriggerPreRunCountdown(updated, segment, nextRemaining)
+                        val milestoneSpoken = if (!countdownSpoken) {
+                            maybeTriggerMilestones(updated, segment, nextRemaining)
+                        } else {
+                            false
+                        }
+                        if (!countdownSpoken && !milestoneSpoken) {
+                            maybeTriggerHrAlert(segment, bpm, guidance, segmentElapsedSec, remainingSec = nextRemaining)
+                        }
                     } else {
+                        val nextSeg = state.segments.getOrNull(state.currentSegmentIndex + 1)
+                        val hadCountdown = nextSeg?.type == PhaseType.RUN && segment.durationSec >= 4
                         advanceToNextSegment(
-                            state.copy(
+                            state = state.copy(
                                 totalElapsedSec = nextElapsed,
                                 currentBpm = bpm,
                                 runSecondsTracked = tracked,
                                 runSecondsInZone = inZone
-                            )
+                            ),
+                            cameFromTimedCountdown = hadCountdown
                         )
                     }
                 }
@@ -350,7 +409,95 @@ class WorkoutForegroundService : Service() {
         }
     }
 
-    private fun advanceToNextSegment(state: WorkoutSessionState) {
+    private fun maybeTriggerPreRunCountdown(
+        state: WorkoutSessionState,
+        currentSeg: WorkoutSegment,
+        nextRemaining: Int
+    ): Boolean {
+        val nextSeg = state.segments.getOrNull(state.currentSegmentIndex + 1) ?: return false
+        if (nextSeg.type != PhaseType.RUN) return false
+
+        return when {
+            nextRemaining == 5 && currentSeg.durationSec >= 10 -> {
+                val cue = when {
+                    nextSeg.totalReps <= 1 -> "Prépare-toi, course dans cinq secondes."
+                    nextSeg.repIndex == 1 -> "Prépare-toi, première course dans cinq secondes."
+                    nextSeg.repIndex == nextSeg.totalReps -> "Dernière course dans cinq secondes."
+                    nextSeg.repIndex % 2 == 0 -> "On reprend dans cinq secondes."
+                    else -> "Prépare-toi, on repart dans cinq secondes."
+                }
+                alertManager.speakCountdownCue(currentSettings, cue, holdDucking = true)
+                true
+            }
+            nextRemaining == 3 && currentSeg.durationSec >= 6 -> {
+                alertManager.speakCountdownCue(currentSettings, "Trois", holdDucking = true)
+                true
+            }
+            nextRemaining == 2 && currentSeg.durationSec >= 5 -> {
+                alertManager.speakCountdownCue(currentSettings, "Deux", holdDucking = true)
+                true
+            }
+            nextRemaining == 1 && currentSeg.durationSec >= 4 -> {
+                alertManager.speakCountdownCue(currentSettings, "Un", holdDucking = true)
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun maybeTriggerMilestones(
+        state: WorkoutSessionState,
+        segment: WorkoutSegment,
+        nextRemaining: Int
+    ): Boolean {
+        val safeFromStart = segmentElapsedSec >= 5
+        val safeBeforeEnd = segment.isDistanceBased || nextRemaining > 8
+        if (!safeFromStart || !safeBeforeEnd) return false
+
+        // 1. 3 minutes before end of session
+        if (!threeMinLeftAnnounced && state.totalDurationSec >= 360 && !segment.isDistanceBased) {
+            val upcoming = state.segments.drop(state.currentSegmentIndex + 1)
+            val allRemainingTimed = upcoming.none { it.isDistanceBased }
+            if (allRemainingTimed) {
+                val totalRemainingSec = nextRemaining + upcoming.sumOf { it.durationSec }
+                if (totalRemainingSec in 177..180) {
+                    threeMinLeftAnnounced = true
+                    alertManager.dispatchAlert(
+                        settings = currentSettings,
+                        kind = AlertKind.MILESTONE,
+                        spokenText = "Encore trois minutes avant la fin de la séance.",
+                        watchTitle = "Encore 3 min",
+                        watchBody = "Dernière ligne droite"
+                    )
+                    return true
+                }
+            }
+        }
+
+        // 2. Halfway through the session
+        if (!halfwayAnnounced && state.totalDurationSec >= 300) {
+            val halfwaySec = state.totalDurationSec / 2
+            if (state.totalElapsedSec >= halfwaySec) {
+                halfwayAnnounced = true
+                alertManager.dispatchAlert(
+                    settings = currentSettings,
+                    kind = AlertKind.MILESTONE,
+                    spokenText = "Tu es à la moitié de la séance, continue comme ça !",
+                    watchTitle = "Mi-séance",
+                    watchBody = "50% accompli · Continue !"
+                )
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun advanceToNextSegment(state: WorkoutSessionState, cameFromTimedCountdown: Boolean) {
+        segmentElapsedSec = 0
+        wasOutOfZoneAlerted = false
+        inZoneStableSec = 0
+
         val nextIndex = state.currentSegmentIndex + 1
         if (nextIndex < state.segments.size) {
             val nextSeg = state.segments[nextIndex]
@@ -363,7 +510,11 @@ class WorkoutForegroundService : Service() {
                 hrGuidance = evaluateGuidance(bpm, nextSeg, currentSettings)
             )
             _sessionState.value = updated
-            announceSegmentStart(nextSeg)
+            announceSegmentStart(
+                segment = nextSeg,
+                hasRunSegments = updated.segments.any { it.type == PhaseType.RUN },
+                withTopChime = cameFromTimedCountdown && nextSeg.type == PhaseType.RUN
+            )
             updateForegroundNotification(updated.planName, nextSeg, nextSeg.durationSec, nextSeg.targetDistanceMeters ?: 0, bpm)
         } else {
             val completedState = state.copy(
@@ -386,7 +537,11 @@ class WorkoutForegroundService : Service() {
         }
     }
 
-    private fun announceSegmentStart(segment: WorkoutSegment) {
+    private fun announceSegmentStart(
+        segment: WorkoutSegment,
+        hasRunSegments: Boolean,
+        withTopChime: Boolean
+    ) {
         val kind = if (segment.type == PhaseType.RUN) AlertKind.PHASE_RUN else AlertKind.PHASE_WALK
 
         val goalSpoken = if (segment.isDistanceBased) {
@@ -403,52 +558,220 @@ class WorkoutForegroundService : Service() {
 
         val spoken = when (segment.type) {
             PhaseType.WARMUP -> "Début de séance, marche pendant $goalSpoken."
-            PhaseType.RUN -> "C'est parti, cours $goalSpoken. Zone cible ${segment.targetBpmRange.first} à ${segment.targetBpmRange.last} battements."
-            PhaseType.WALK -> "Marche active, $goalSpoken."
-            PhaseType.EXTENDED_WALK -> "Fin de l'alternance. Continue en marche calme pendant $goalSpoken."
-            PhaseType.COOLDOWN -> "Fin de séance, marche calme pendant $goalSpoken."
+            PhaseType.RUN -> buildRunAnnouncement(segment, goalSpoken)
+            PhaseType.WALK -> buildWalkAnnouncement(segment, goalSpoken)
+            PhaseType.EXTENDED_WALK, PhaseType.COOLDOWN -> {
+                if (hasRunSegments) {
+                    "Fin de l'alternance. Marche calme pendant $goalSpoken pour terminer la séance."
+                } else {
+                    "Fin de séance, marche calme pendant $goalSpoken."
+                }
+            }
         }
         alertManager.dispatchAlert(
             settings = currentSettings,
             kind = kind,
             spokenText = spoken,
             watchTitle = segment.label,
-            watchBody = "$goalCompact · Cible ${segment.targetBpmRange.first}-${segment.targetBpmRange.last} bpm"
+            watchBody = "$goalCompact · Cible ${segment.targetBpmRange.first}-${segment.targetBpmRange.last} bpm",
+            withTopChime = withTopChime
         )
     }
 
-    private fun spokenDuration(seconds: Int): String = when {
-        seconds >= 60 && seconds % 60 == 0 -> "${seconds / 60} minutes"
-        seconds >= 60 -> "${seconds / 60} minutes ${seconds % 60} secondes"
-        else -> "$seconds secondes"
+    private fun buildRunAnnouncement(segment: WorkoutSegment, goalSpoken: String): String {
+        val rep = segment.repIndex
+        val total = segment.totalReps
+        val zonePrompt = "Zone cible ${segment.targetBpmRange.first} à ${segment.targetBpmRange.last} battements."
+
+        // Continuous run (single block)
+        if (total <= 1) {
+            return "C'est parti pour $goalSpoken de course. $zonePrompt"
+        }
+
+        // First iteration: announce duration/distance AND target HR zone (once per session)
+        if (rep <= 1) {
+            return "Course une, pour $goalSpoken. $zonePrompt"
+        }
+
+        // Mention duration/distance 1 time out of 3 (reps 1, 4, 7, 10...)
+        val mentionGoal = (rep % 3 == 1)
+        val remainingReps = (total - rep + 1).coerceAtLeast(1)
+        val pastHalfway = total >= 4 && rep > (total / 2)
+
+        // Last iteration
+        if (rep >= total) {
+            return if (mentionGoal) {
+                "Dernière course, $goalSpoken. On donne tout !"
+            } else {
+                "Dernière course, lâche rien !"
+            }
+        }
+
+        // Second half: highlight remaining iterations
+        if (pastHalfway) {
+            val remWord = spokenSmallCount(remainingReps)
+            val goalSuffix = if (mentionGoal) " $goalSpoken." else ""
+            return when (rep % 3) {
+                0 -> "Course $rep, plus que $remWord courses.$goalSuffix"
+                1 -> "Plus que $remWord courses, garde le rythme.$goalSuffix"
+                else -> "Allez, encore $remWord courses.$goalSuffix"
+            }
+        }
+
+        // First half: vary phrasing with iteration number
+        return when (rep % 3) {
+            0 -> "Course $rep, garde une foulée souple."
+            1 -> "Course $rep, $goalSpoken, c'est parti !"
+            else -> "Allez, course $rep."
+        }
     }
 
-    private fun spokenDistance(meters: Int): String = when {
-        meters >= 1000 && meters % 1000 == 0 -> "${meters / 1000} kilomètres"
-        meters >= 1000 -> "${meters / 1000} kilomètres ${meters % 1000} mètres"
-        else -> "$meters mètres"
+    private fun buildWalkAnnouncement(segment: WorkoutSegment, goalSpoken: String): String {
+        val rep = segment.repIndex
+        if (rep <= 1) {
+            return "Marche active, $goalSpoken. Récupère tranquillement."
+        }
+        return when (rep % 3) {
+            1 -> "Marche active, $goalSpoken."
+            2 -> "Récupération, marche."
+            else -> "Marche active, souffle bien."
+        }
     }
 
-    private fun maybeTriggerHrAlert(segment: WorkoutSegment, bpm: Int?, guidance: HrGuidance) {
+    private fun spokenSmallCount(count: Int): String = when (count) {
+        1 -> "une"
+        2 -> "deux"
+        3 -> "trois"
+        4 -> "quatre"
+        5 -> "cinq"
+        6 -> "six"
+        7 -> "sept"
+        8 -> "huit"
+        9 -> "neuf"
+        10 -> "dix"
+        else -> count.toString()
+    }
+
+    private fun spokenFeminineUnit(value: Int, singular: String, plural: String): String = when (value) {
+        1 -> "une $singular"
+        21 -> "vingt-et-une $plural"
+        31 -> "trente-et-une $plural"
+        41 -> "quarante-et-une $plural"
+        51 -> "cinquante-et-une $plural"
+        else -> "$value $plural"
+    }
+
+    private fun spokenMasculineUnit(value: Int, singular: String, plural: String): String = when (value) {
+        1 -> "un $singular"
+        else -> "$value $plural"
+    }
+
+    private fun spokenDuration(seconds: Int): String {
+        val safeSec = seconds.coerceAtLeast(0)
+        val minutes = safeSec / 60
+        val rem = safeSec % 60
+        val minPart = if (minutes > 0) spokenFeminineUnit(minutes, "minute", "minutes") else ""
+        val secPart = if (rem > 0) spokenFeminineUnit(rem, "seconde", "secondes") else ""
+        return when {
+            minutes > 0 && rem == 0 -> minPart
+            minutes > 0 && rem == 30 -> "$minPart trente"
+            minutes > 0 && rem == 1 -> "$minPart et une seconde"
+            minutes > 0 -> "$minPart $secPart"
+            rem > 0 -> secPart
+            else -> "zéro seconde"
+        }
+    }
+
+    private fun spokenDistance(meters: Int): String {
+        val safeM = meters.coerceAtLeast(0)
+        val km = safeM / 1000
+        val rem = safeM % 1000
+        val kmPart = if (km > 0) spokenMasculineUnit(km, "kilomètre", "kilomètres") else ""
+        val mPart = if (rem > 0) spokenMasculineUnit(rem, "mètre", "mètres") else ""
+        return when {
+            km > 0 && rem == 0 -> kmPart
+            km > 0 && rem == 500 -> "$kmPart cinq cents"
+            km > 0 && rem == 1 -> "$kmPart et un mètre"
+            km > 0 -> "$kmPart $mPart"
+            rem > 0 -> mPart
+            else -> "zéro mètre"
+        }
+    }
+
+    private fun maybeTriggerHrAlert(
+        segment: WorkoutSegment,
+        bpm: Int?,
+        guidance: HrGuidance,
+        elapsedInSegment: Int,
+        remainingSec: Int
+    ) {
         if (bpm == null || segment.type != PhaseType.RUN) return
-        if (guidance != HrGuidance.TOO_HIGH && guidance != HrGuidance.TOO_LOW) return
+
+        // Grace period at start of a run segment so HR has time to settle and voice doesn't collide
+        if (elapsedInSegment < HR_PHASE_GRACE_SEC) {
+            inZoneStableSec = 0
+            return
+        }
+
+        // Quiet window right before a timed transition/countdown
+        if (!segment.isDistanceBased && remainingSec in 1..HR_PRE_END_QUIET_SEC) {
+            return
+        }
 
         val nowSec = System.currentTimeMillis() / 1000L
+
+        if (guidance == HrGuidance.IN_ZONE) {
+            if (wasOutOfZoneAlerted) {
+                inZoneStableSec += 1
+                if (inZoneStableSec >= HR_BACK_IN_ZONE_STABLE_SEC) {
+                    wasOutOfZoneAlerted = false
+                    inZoneStableSec = 0
+                    lastHrAlertEpochSec = nowSec
+                    val spoken = if (hrAlertVariantCounter++ % 2 == 0) {
+                        "Parfait, tu es de retour dans ta zone cible à $bpm battements."
+                    } else {
+                        "Bien joué, ton cœur est revenu dans la zone à $bpm battements."
+                    }
+                    alertManager.dispatchAlert(
+                        settings = currentSettings,
+                        kind = AlertKind.HR_BACK_IN_ZONE,
+                        spokenText = spoken,
+                        watchTitle = "En zone · $bpm bpm",
+                        watchBody = "Retour dans la zone cible"
+                    )
+                }
+            }
+            return
+        }
+
+        if (guidance != HrGuidance.TOO_HIGH && guidance != HrGuidance.TOO_LOW) return
+        inZoneStableSec = 0
+
         if (nowSec - lastHrAlertEpochSec < currentSettings.hrAlertCooldownSec) return
         lastHrAlertEpochSec = nowSec
+        wasOutOfZoneAlerted = true
 
+        val variant = hrAlertVariantCounter++ % 2
         when (guidance) {
             HrGuidance.TOO_HIGH -> alertManager.dispatchAlert(
                 settings = currentSettings,
                 kind = AlertKind.HR_TOO_HIGH,
-                spokenText = "Ralentis un peu, ton cœur est à $bpm battements.",
+                spokenText = if (variant == 0) {
+                    "Ralentis un peu, ton cœur est à $bpm battements."
+                } else {
+                    "Lève un peu le pied, tu es à $bpm battements."
+                },
                 watchTitle = "Ralentis · $bpm bpm",
                 watchBody = "Cible max : ${segment.targetBpmRange.last} bpm"
             )
             HrGuidance.TOO_LOW -> alertManager.dispatchAlert(
                 settings = currentSettings,
                 kind = AlertKind.HR_TOO_LOW,
-                spokenText = "Tu peux accélérer légèrement, tu es à $bpm battements.",
+                spokenText = if (variant == 0) {
+                    "Tu peux accélérer légèrement, tu es à $bpm battements."
+                } else {
+                    "Augmente un peu l'allure, tu es à $bpm battements."
+                },
                 watchTitle = "Accélère · $bpm bpm",
                 watchBody = "Cible min : ${segment.targetBpmRange.first} bpm"
             )
